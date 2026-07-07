@@ -29,6 +29,15 @@ const env = process.env;
 const SIGNAL_PORT = parseInt(env.SIGNAL_PORT, 10) || 9100;
 const RECORD_DIR = env.RECORD_DIR || 'outputs';
 const WIRE_SAMPLE_RATE = parseInt(env.WIRE_SAMPLE_RATE, 10) || 48000;
+// Cap on how much unplayed audio we'll buffer per direction. forwardBuffers
+// has no natural drain-rate feedback (sink.ondata arrivals vs. the fixed
+// 100ms pacer aren't clock-synced), so any persistent drift where audio
+// arrives even slightly faster than real-time accumulates forever instead of
+// leveling off -- across a multi-minute call this silently grows into
+// multi-second latency. Trimming from the front bounds worst-case latency to
+// this cap instead of it growing unbounded.
+const MAX_BUFFER_MS = 200;
+const MAX_BUFFER_BYTES = Math.floor(WIRE_SAMPLE_RATE * (MAX_BUFFER_MS / 1000)) * 2; // mono PCM16
 
 // State
 let offers = { A: null, B: null };
@@ -152,9 +161,19 @@ async function setupPeerConnections() {
           console.log(`[Orch] sink(${role})#${sinkEventCount[role]} bytesIn=${viewBuf.length} mod960=${mod960} mod1920=${mod1920}`);
           firstLogsRemaining[role] -= 1;
         }
-        // Buffer audio for the other side only; pacing happens via per-role scheduler
-        forwardBuffers[other] = Buffer.concat([forwardBuffers[other], viewBuf]);
-        backlogBytes[other] = forwardBuffers[other].length;
+        // Buffer audio for the other side only; pacing happens via per-role scheduler.
+        // Don't accumulate anything until BOTH roles are actually connected --
+        // otherwise whoever connects first fills forwardBuffers[other] with
+        // audio the second person can't receive yet, and it's all dumped on
+        // them the moment they join instead of starting the call clean.
+        if (ready.A && ready.B) {
+          forwardBuffers[other] = Buffer.concat([forwardBuffers[other], viewBuf]);
+          if (forwardBuffers[other].length > MAX_BUFFER_BYTES) {
+            // Drop the oldest excess rather than let latency creep up forever.
+            forwardBuffers[other] = forwardBuffers[other].slice(-MAX_BUFFER_BYTES);
+          }
+          backlogBytes[other] = forwardBuffers[other].length;
+        }
 
         // Also record raw incoming audio (what we received from this role)
         writers[role].write(viewBuf);

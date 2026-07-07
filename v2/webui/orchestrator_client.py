@@ -44,10 +44,18 @@ class PacedQueueAudioTrack(MediaStreamTrack):
 
     kind = "audio"
 
+    # Cap on how much unplayed mic audio we'll hold before dropping the
+    # oldest excess. Without this, if write() (mic input) ever runs even
+    # slightly faster than the fixed 10ms real-time drain in recv(), _buf
+    # grows without bound and latency creeps up over the course of a call
+    # instead of leveling off.
+    MAX_BUFFER_MS = 200
+
     def __init__(self, sample_rate: int):
         super().__init__()
         self._sample_rate = sample_rate
         self._samples_per_frame = sample_rate * FRAME_MS // 1000
+        self._max_buffer_bytes = int(sample_rate * (self.MAX_BUFFER_MS / 1000)) * 2
         self._buf = bytearray()
         self._lock = asyncio.Lock()
         self._timestamp = 0
@@ -56,6 +64,8 @@ class PacedQueueAudioTrack(MediaStreamTrack):
     async def write(self, pcm16_bytes: bytes) -> None:
         async with self._lock:
             self._buf.extend(pcm16_bytes)
+            if len(self._buf) > self._max_buffer_bytes:
+                del self._buf[: len(self._buf) - self._max_buffer_bytes]
 
     async def _read_frame_bytes(self) -> bytes:
         frame_bytes = self._samples_per_frame * 2
@@ -99,7 +109,11 @@ class OrchestratorClient:
         self.wire_sample_rate = wire_sample_rate
         self.role = role
         self.outbound_track = PacedQueueAudioTrack(wire_sample_rate)
-        self.inbound_queue: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=200)
+        # Frames here are ~20ms each (aiortc's default Opus frame size), so a
+        # maxsize of 200 would allow ~4s of latency to build up before the
+        # drop-oldest logic below even kicks in. Cap much tighter so drift
+        # can't silently accumulate into multi-second delay.
+        self.inbound_queue: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=15)
         self._pc = RTCPeerConnection()
         self._ws: websockets.WebSocketClientProtocol | None = None
         self._recv_task: asyncio.Task | None = None
