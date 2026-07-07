@@ -24,7 +24,7 @@ import logging
 import os
 
 import numpy as np
-from fastrtc import AsyncStreamHandler, Stream, wait_for_item
+from fastrtc import AsyncStreamHandler, Stream, get_turn_credentials, wait_for_item
 
 from orchestrator_client import OrchestratorClient
 
@@ -75,7 +75,16 @@ class OrchestratorBridgeHandler(AsyncStreamHandler):
 
 def build_stream(signal_url: str, wire_sample_rate: int, role: str = "A") -> Stream:
     handler = OrchestratorBridgeHandler(signal_url, wire_sample_rate, role)
-    return Stream(handler=handler, modality="audio", mode="send-receive")
+    # Without a TURN relay, browsers behind a different NAT/VPN than this
+    # server (e.g. colleagues connecting over the public gradio.live share
+    # link) can fail ICE negotiation entirely ("connection failed" on
+    # record) since no direct or STUN-reflexive candidate pair succeeds.
+    return Stream(
+        handler=handler,
+        modality="audio",
+        mode="send-receive",
+        rtc_configuration=get_turn_credentials,
+    )
 
 
 def parse_args() -> argparse.Namespace:
