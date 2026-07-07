@@ -175,8 +175,12 @@ async function setupPeerConnections() {
           backlogBytes[other] = forwardBuffers[other].length;
         }
 
-        // Also record raw incoming audio (what we received from this role)
-        writers[role].write(viewBuf);
+        // Also record raw incoming audio (what we received from this role) --
+        // but only once both roles are connected, so a lone early connector
+        // isn't recorded solo before the other side ever joins.
+        if (ready.A && ready.B) {
+          writers[role].write(viewBuf);
+        }
 
         // *** Per-second frames-out stats ***
         // const now = Date.now();
