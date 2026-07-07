@@ -213,6 +213,15 @@ async function setupPeerConnections() {
         );
       });
     };
+
+    // Stop recording as soon as either side's media connection drops, rather
+    // than continuing to record silence from whichever side is still up.
+    pc.onconnectionstatechange = () => {
+      console.log(`[Orch] Role ${role} connectionState=${pc.connectionState}`);
+      if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
+        shutdownAndMix(`Role ${role} disconnected (connectionState=${pc.connectionState})`);
+      }
+    };
   });
 
   // No global silence injector; pacers enforce real-time cadence
@@ -222,9 +231,14 @@ function checkBothReady() {
   if (ready.A && ready.B) console.log('Both peers ready—streaming and recording.');
 }
 
-// Handle shutdown and mix
-process.on('SIGINT', async () => {
-  console.error('[Orch] SIGINT caught; outDir =', outDir);
+// Handle shutdown and mix. Idempotent/guarded so it only runs once, whether
+// triggered by SIGINT or by one side's peer connection dropping.
+let shuttingDown = false;
+async function shutdownAndMix(reason) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  console.error(`[Orch] Shutting down (${reason}); outDir =`, outDir);
   console.log('\nShutting down gracefully...');
 
   // Stop sinks
@@ -266,4 +280,6 @@ process.on('SIGINT', async () => {
     console.error('Warning: Audio files not found, skipping mix creation');
     process.exit();
   }
-});
+}
+
+process.on('SIGINT', () => shutdownAndMix('SIGINT'));
