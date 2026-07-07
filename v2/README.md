@@ -88,6 +88,49 @@ bash run_dataset.sh prompts_staged_200.json --base-out ./outputs --adapter-b ada
 
 ---
 
+## 🎙️ Talk to a System Yourself
+
+Instead of an automated Examiner, you can play Role A yourself through a browser and have a live conversation with whatever adapter is plugged into Role B — useful for quickly sanity-checking a new adapter or just trying a system out.
+
+This is powered by `webui/human_adapter.py`, a Python adapter that connects to `orchestrator.js` exactly like the Node adapters in `adapters/` (same WebRTC signaling contract), but bridges the audio to a [fastrtc](https://fastrtc.org) browser UI instead of a model API.
+
+### Setup
+```bash
+# In your fdb2 Python environment
+pip install -r webui/requirements.txt
+```
+
+### Run
+Use `single_conversation.sh` with `--human-a` and/or `--human-b` to skip launching a model adapter for that role and start a human browser UI instead:
+```bash
+bash single_conversation.sh \
+  --human-a \
+  --adapter-b adapters/moshi_adapter.js
+```
+Then open `http://localhost:7860` (or your `--human-ui-port-a`) in your browser, allow microphone access, and start talking — audio is relayed live to the Role B system through the orchestrator, and the conversation is recorded to `A.wav`/`B.wav`/`combined.wav` as usual.
+
+### Two humans talking to each other
+Pass both `--human-a` and `--human-b` to skip model adapters entirely (no `OPENAI_API_KEY`/token server needed in this mode) and get two independent browser UIs, one per role:
+```bash
+bash single_conversation.sh --human-a --human-b
+```
+Open `http://localhost:7860` (Role A) and `http://localhost:7861` (Role B) in two separate browser tabs/windows — or on two different machines on the same network by using that machine's hostname/IP instead of `localhost` — and talk to each other through the orchestrator's relay.
+
+| Flag | Description | Default |
+| ---- | ----------- | ------- |
+| `--human-a` | Play Role A yourself via a browser UI instead of `--adapter-a`. | *off* |
+| `--human-b` | Play Role B yourself via a browser UI instead of `--adapter-b`. | *off* |
+| `--human-ui-port-a` | Port for the human Role A browser UI. | `7860` |
+| `--human-ui-port-b` | Port for the human Role B browser UI. | `7861` |
+
+You can also run the adapter standalone per role (e.g. against an orchestrator started separately):
+```bash
+python webui/human_adapter.py --role A --signal-url ws://localhost:9100/signal --ui-port 7860
+python webui/human_adapter.py --role B --signal-url ws://localhost:9100/signal --ui-port 7861
+```
+
+---
+
 ## 📊 Running Evaluations
 
 After your inference runs are complete and the audio files (`A.wav`, `B.wav`, `combined.wav`) are saved in the output directory, you can calculate the final scores using our ASR and LLM-as-a-judge pipelines.

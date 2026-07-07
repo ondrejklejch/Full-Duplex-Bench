@@ -1,0 +1,5 @@
+aiortc
+fastrtc
+websockets
+numpy
+python-dotenv

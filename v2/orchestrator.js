@@ -9,7 +9,7 @@ const express = require('express');
 const http = require('http');
 const WebSocket = require('ws');
 console.log('[Orch] Loading wrtc...');
-const wrtc = require('wrtc');
+const wrtc = require('@roamhq/wrtc');
 console.log('[Orch] wrtc loaded successfully');
 const { RTCPeerConnection, RTCSessionDescription } = wrtc;
 const { RTCAudioSink, RTCAudioSource } = wrtc.nonstandard;
@@ -254,7 +254,7 @@ process.on('SIGINT', async () => {
   if (fs.existsSync(a) && fs.existsSync(b)) {
     // Use amerge to create stereo output: A.wav -> left channel, B.wav -> right channel
     // -ac 2 ensures stereo output, duration=longest pads the shorter track with silence
-    const cmd = `ffmpeg -i ${a} -i ${b} -filter_complex "[0:a][1:a]amerge=inputs=2,pan=stereo|c0<c0|c1<c1[aout]" -map "[aout]" -ac 2 ${combined}`;
+    const cmd = `ffmpeg -y -i ${a} -i ${b} -filter_complex "[0:a][1:a]amerge=inputs=2,pan=stereo|c0<c0|c1<c1[aout]" -map "[aout]" -ac 2 ${combined}`;
     exec(cmd, (err, stdout, stderr) => {
       console.error('[Orch] ffmpeg stdout:', stdout);
       console.error('[Orch] ffmpeg stderr:', stderr);

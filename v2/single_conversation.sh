@@ -55,11 +55,19 @@ TASK_PROMPT_B="${TASK_PROMPT_B:-}"
 # Examiner mode: slow (default) or fast
 EXAMINER_MODE="${EXAMINER_MODE:-slow}"
 
+# Human-in-the-loop roles (webui/human_adapter.py instead of a JS adapter)
+HUMAN_A=false
+HUMAN_B=false
+HUMAN_UI_PORT_A="${HUMAN_UI_PORT_A:-${HUMAN_UI_PORT:-7860}}"
+HUMAN_UI_PORT_B="${HUMAN_UI_PORT_B:-7861}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+
 # Paths (adjust if needed)
 ORCH_JS="orchestrator.js"
 ADAPTER_A_JS="adapters/gptRealtime_adapter.js"
 ADAPTER_B_JS="adapters/gptRealtime_adapter.js"
 TOKEN_SERVER_JS="adapters/openai_token_server.js"
+HUMAN_ADAPTER_PY="webui/human_adapter.py"
 
 # ── CLI overrides (prompts/voices/ports) ────────────────────────────────────────────────
 print_usage() {
@@ -81,6 +89,12 @@ print_usage() {
   echo "  --voice-a NAME             Set voice for Role A (default: $VOICE_A)"
   echo "  --voice-b NAME             Set voice for Role B (default: $VOICE_B)"
   echo "  --examiner-mode MODE       GPT examiner VAD mode: slow (default) or fast"
+  echo "  --human-a                  Play Role A yourself via a browser UI (webui/human_adapter.py)"
+  echo "                             instead of launching --adapter-a."
+  echo "  --human-b                  Play Role B yourself via a browser UI instead of --adapter-b."
+  echo "                             Combine both flags to have two humans talk to each other."
+  echo "  --human-ui-port-a N        Port for the human Role A browser UI (default: $HUMAN_UI_PORT_A)"
+  echo "  --human-ui-port-b N        Port for the human Role B browser UI (default: $HUMAN_UI_PORT_B)"
   echo "  --signal-port N            Orchestrator signaling port (default: $SIGNAL_PORT)"
   echo "  --token-server-port N      OpenAI token server port (default: $TOKEN_SERVER_PORT)"
   echo "  --record-dir PATH          Output directory for recordings (default: $RECORD_DIR)"
@@ -147,6 +161,16 @@ while [[ $# -gt 0 ]]; do
       if [[ -z "${2:-}" ]]; then echo "Missing value for --examiner-mode"; exit 2; fi
       if [[ "$2" != "slow" && "$2" != "fast" ]]; then echo "Invalid --examiner-mode: must be 'slow' or 'fast'"; exit 2; fi
       EXAMINER_MODE="$2"; shift 2 ;;
+    --human-a)
+      HUMAN_A=true; shift ;;
+    --human-b)
+      HUMAN_B=true; shift ;;
+    --human-ui-port-a)
+      if [[ -z "${2:-}" ]]; then echo "Missing value for --human-ui-port-a"; exit 2; fi
+      HUMAN_UI_PORT_A="$2"; shift 2 ;;
+    --human-ui-port-b)
+      if [[ -z "${2:-}" ]]; then echo "Missing value for --human-ui-port-b"; exit 2; fi
+      HUMAN_UI_PORT_B="$2"; shift 2 ;;
     -h|--help)
       print_usage; exit 0 ;;
     *)
@@ -154,8 +178,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Export recording dir for child processes (orchestrator, adapters)
+# Export for child processes: orchestrator.js only reads SIGNAL_PORT from the
+# environment (it has no --port CLI flag, despite being invoked with one below).
 export RECORD_DIR
+export SIGNAL_PORT
 
 # Prepare Role A prefill (USER role) and keep system prompt separate
 PREFILL_A=""
@@ -165,8 +191,15 @@ PREFILL_A=""
 #   PREFILL_A="$TASK_PROMPT"
 # fi
 
+# Token server (and OPENAI_API_KEY) is only needed if at least one role still
+# uses the GPT-4o adapter; two humans talking to each other need neither.
+NEED_TOKEN_SERVER=true
+if [[ "$HUMAN_A" == true && "$HUMAN_B" == true ]]; then
+  NEED_TOKEN_SERVER=false
+fi
+
 # ── Guardrails ──────────────────────────────────────────────────────────────────────────────
-if [ -z "${OPENAI_API_KEY:-}" ]; then
+if [[ "$NEED_TOKEN_SERVER" == true && -z "${OPENAI_API_KEY:-}" ]]; then
   echo "[Launcher] ERROR: OPENAI_API_KEY is not set (for GPT‑4o token server)."
   exit 1
 fi
@@ -184,14 +217,44 @@ sleep 0.8
 echo "[Launcher] Orchestrator signaling at ${SIGNAL_URL}"
 
 # ── Start OpenAI token server (for ephemeral Realtime tokens) ───────────────────────────────
-echo "🔑 Starting OpenAI token server on port ${TOKEN_SERVER_PORT}…"
-# Inherit env so server can read OPENAI_API_KEY
-node "$TOKEN_SERVER_JS" &
-TOKEN_PID=$!
-echo "[Launcher] Token server PID: $TOKEN_PID"
+TOKEN_PID=""
+if [[ "$NEED_TOKEN_SERVER" == true ]]; then
+  echo "🔑 Starting OpenAI token server on port ${TOKEN_SERVER_PORT}…"
+  # Inherit env so server can read OPENAI_API_KEY
+  node "$TOKEN_SERVER_JS" &
+  TOKEN_PID=$!
+  echo "[Launcher] Token server PID: $TOKEN_PID"
 
-# give it a moment to bind
-sleep 0.5
+  # give it a moment to bind
+  sleep 0.5
+else
+  echo "[Launcher] Skipping OpenAI token server (both roles are human)."
+fi
+
+# Watches a human_adapter.py log for its fastrtc/gradio public share URL and
+# prints it once found (share=True makes it take a few seconds to appear).
+watch_for_gradio_url() {
+  local logfile="$1" label="$2"
+  (
+    local url="" line
+    for _ in $(seq 1 60); do
+      if [[ -f "$logfile" ]]; then
+        while IFS= read -r line; do
+          if [[ "$line" =~ (https://[a-zA-Z0-9.-]+\.gradio\.live[^[:space:]]*) ]]; then
+            url="${BASH_REMATCH[1]}"
+            break
+          fi
+        done < "$logfile"
+      fi
+      if [[ -n "$url" ]]; then
+        echo "[Launcher] ${label} public Gradio URL: ${url}"
+        return
+      fi
+      sleep 1
+    done
+    echo "[Launcher] ${label}: no public Gradio URL detected within 60s (see $logfile)"
+  ) &
+}
 
 COMPOSED_PROMPT_A="$PROMPT_A"
 if [[ -n "$TASK_PROMPT_A" ]]; then
@@ -200,21 +263,49 @@ elif [[ -n "$TASK_PROMPT" ]]; then
   printf -v COMPOSED_PROMPT_A "%s\n\n%s" "$PROMPT_A" "$TASK_PROMPT"
 fi
 
-# ── Launch GPT-4o adapter (Role A) ─────────────────────────────────────────────────────────
-echo "🧊 Launching GPT-4o adapter (Role A) with examiner mode: ${EXAMINER_MODE}…"
-node "$ADAPTER_A_JS" \
-  --role A \
-  --signalUrl "$SIGNAL_URL" \
-  --tokenServer "$TOKEN_SERVER_URL" \
-  --voice "$VOICE_A" \
-  --vadMode "$EXAMINER_MODE" \
-  --systemPrompt "$COMPOSED_PROMPT_A" &
-PID_A=$!
-echo "[Launcher] Adapter A PID: $PID_A"
+# ── Launch Role A: human (browser UI) or GPT-4o adapter ─────────────────────────────────────
+if [[ "$HUMAN_A" == true ]]; then
+  echo "🧑 Launching human Role A UI (webui/human_adapter.py) on port ${HUMAN_UI_PORT_A}…"
+  HUMAN_A_LOG="$(mktemp)"
+  HUMAN_A_LOG="a.log"
+  PYTHONUNBUFFERED=1 "$PYTHON_BIN" "$HUMAN_ADAPTER_PY" \
+    --role A \
+    --signal-url "$SIGNAL_URL" \
+    --wire-sample-rate "${WIRE_SAMPLE_RATE:-48000}" \
+    --ui-port "$HUMAN_UI_PORT_A" < /dev/null > "$HUMAN_A_LOG" 2>&1 &
+  PID_A=$!
+  echo "[Launcher] Human adapter A PID: $PID_A (log: $HUMAN_A_LOG)"
+  echo "[Launcher] Open http://localhost:${HUMAN_UI_PORT_A} in your browser to talk as Role A."
+  watch_for_gradio_url "$HUMAN_A_LOG" "Role A"
+else
+  echo "🧊 Launching GPT-4o adapter (Role A) with examiner mode: ${EXAMINER_MODE}…"
+  node "$ADAPTER_A_JS" \
+    --role A \
+    --signalUrl "$SIGNAL_URL" \
+    --tokenServer "$TOKEN_SERVER_URL" \
+    --voice "$VOICE_A" \
+    --vadMode "$EXAMINER_MODE" \
+    --systemPrompt "$COMPOSED_PROMPT_A" &
+  PID_A=$!
+  echo "[Launcher] Adapter A PID: $PID_A"
+fi
 
-# ── Launch GPT-4o adapter (Role B) ─────────────────────────────────────────────────────────
-echo "🧊 Launching adapter (Role B)…"
-if [[ "$ADAPTER_B_JS" == "adapters/gptRealtime_adapter.js" ]]; then
+# ── Launch Role B: human (browser UI) or GPT-4o/other adapter ───────────────────────────────
+if [[ "$HUMAN_B" == true ]]; then
+  echo "🧑 Launching human Role B UI (webui/human_adapter.py) on port ${HUMAN_UI_PORT_B}…"
+  HUMAN_B_LOG="$(mktemp)"
+  HUMAN_B_LOG="b.log"
+  PYTHONUNBUFFERED=1 "$PYTHON_BIN" "$HUMAN_ADAPTER_PY" \
+    --role B \
+    --signal-url "$SIGNAL_URL" \
+    --wire-sample-rate "${WIRE_SAMPLE_RATE:-48000}" \
+    --ui-port "$HUMAN_UI_PORT_B" < /dev/null > "$HUMAN_B_LOG" 2>&1 &
+  PID_B=$!
+  echo "[Launcher] Human adapter B PID: $PID_B (log: $HUMAN_B_LOG)"
+  echo "[Launcher] Open http://localhost:${HUMAN_UI_PORT_B} in your browser to talk as Role B."
+  watch_for_gradio_url "$HUMAN_B_LOG" "Role B"
+elif [[ "$ADAPTER_B_JS" == "adapters/gptRealtime_adapter.js" ]]; then
+  echo "🧊 Launching GPT-4o adapter (Role B)…"
   node "$ADAPTER_B_JS" \
     --role B \
     --signalUrl "$SIGNAL_URL" \
@@ -222,25 +313,30 @@ if [[ "$ADAPTER_B_JS" == "adapters/gptRealtime_adapter.js" ]]; then
     --voice "$VOICE_B" \
     --vadMode "$EXAMINER_MODE" \
     --systemPrompt "$PROMPT_B" &
+  PID_B=$!
+  echo "[Launcher] Adapter B PID: $PID_B"
 else
+  echo "🧊 Launching adapter (Role B)…"
   node "$ADAPTER_B_JS" \
     --role B \
     --signalUrl "$SIGNAL_URL" \
     --moshiUrl "ws://localhost:8998/api/chat" \
     --tokenServer "$TOKEN_SERVER_URL" &
+  PID_B=$!
+  echo "[Launcher] Adapter B PID: $PID_B"
 fi
-PID_B=$!
-echo "[Launcher] Adapter B PID: $PID_B"
 
 # ── Signal handling & cleanup ──────────────────────────────────────────────────────────────
 cleanup() {
   echo -e "\n[Launcher] Shutting down processes…"
   # Ask orchestrator to mix down (SIGINT)
   kill -SIGINT "$ORCH_PID" 2>/dev/null || true
-  # Terminate adapters and token server
-  kill "$PID_A" "$PID_B" "$TOKEN_PID" 2>/dev/null || true
+  # Terminate adapters and token server (TOKEN_PID may be empty if skipped)
+  kill "$PID_A" "$PID_B" ${TOKEN_PID:+"$TOKEN_PID"} 2>/dev/null || true
   # Wait for orchestrator to finish mixdown
   wait "$ORCH_PID" 2>/dev/null || true
+  # Clean up human adapter logs (only created when --human-a/--human-b are used)
+  #rm -f "${HUMAN_A_LOG:-}" "${HUMAN_B_LOG:-}" 2>/dev/null || true
   echo "[Launcher] Bye."
 }
 trap cleanup SIGINT SIGTERM
